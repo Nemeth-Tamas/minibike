@@ -15,5 +15,6 @@ struct FakeWire {
   int requestFrom(int,size_t count);
   int read();
   int left=0;
+  bool failNextRead = false;
 };
 extern FakeWire Wire;

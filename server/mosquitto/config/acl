@@ -1,7 +1,9 @@
 user bike
 topic write pedal/v1/bike-001/events
+topic write pedal/v1/bike-001/health
 topic read pedal/v1/bike-001/ack
 
 user backend
 topic read pedal/v1/+/events
+topic read pedal/v1/+/health
 topic write pedal/v1/+/ack

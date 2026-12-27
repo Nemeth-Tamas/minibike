@@ -11,6 +11,10 @@
 #include <sys/time.h>
 #include <driver/pulse_cnt.h>
 #include <esp_err.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <Preferences.h>
 #include <cstring>
 #include "Config.h"
 #include "Journal.h"
@@ -23,6 +27,92 @@ MQTTClient mqtt(2048, 2048);
 String eventTopic = String("pedal/v1/") + cfg::DEVICE_ID + "/events";
 String ackTopic = String("pedal/v1/") + cfg::DEVICE_ID + "/ack";
 uint32_t currentBootToken = 0;
+const String healthTopic = String("pedal/v1/") + cfg::DEVICE_ID + "/health";
+bool journalReady = false, eepromHealthy = false, healthDirty = true;
+uint32_t i2cFailures = 0, i2cRecoveries = 0, bootCount = 0, faultEpisodes = 0;
+uint32_t lastI2CTry = 0, lastI2CProbe = 0;
+bool faultRecorded = false, watchdogActive = false;
+Preferences diagnostics;
+
+void watchdogStart() {
+  esp_task_wdt_config_t config = {};
+  config.timeout_ms = 60000;
+  config.idle_core_mask = 1; // ESP32-C6 is single-core
+  config.trigger_panic = true;
+  esp_err_t result = esp_task_wdt_init(&config);
+  if (result == ESP_ERR_INVALID_STATE) result = esp_task_wdt_reconfigure(&config);
+  if (result != ESP_OK) {
+    Serial.printf("[WATCHDOG] init error %d\n", result);
+    return;
+  }
+  if (esp_task_wdt_status(nullptr) == ESP_OK ||
+      esp_task_wdt_add(nullptr) == ESP_OK) watchdogActive = true;
+}
+void watchdogFeed() { if (watchdogActive) esp_task_wdt_reset(); }
+
+void markEepromFault() {
+  ++i2cFailures;
+  if (eepromHealthy) Serial.println("[CRITICAL] EEPROM offline; buffering only in RAM");
+  eepromHealthy = false;
+  healthDirty = true;
+  if (!faultRecorded) {
+    faultRecorded = true;
+    ++faultEpisodes;
+    if (diagnostics.isKey("boots")) diagnostics.putUInt("faults", faultEpisodes);
+  }
+}
+
+// Release both lines (never drive high); stop if SCL is held low.
+bool recoverBus() {
+  Wire.end();
+  pinMode(cfg::I2C_SDA, INPUT_PULLUP);
+  pinMode(cfg::I2C_SCL, INPUT_PULLUP);
+  delayMicroseconds(10);
+  for (int i = 0; i < 9 && digitalRead(cfg::I2C_SDA) == LOW; ++i) {
+    if (digitalRead(cfg::I2C_SCL) == LOW) break;
+    digitalWrite(cfg::I2C_SCL, LOW);
+    pinMode(cfg::I2C_SCL, OUTPUT_OPEN_DRAIN);
+    delayMicroseconds(10);
+    pinMode(cfg::I2C_SCL, INPUT_PULLUP);
+    delayMicroseconds(10);
+  }
+  if (digitalRead(cfg::I2C_SCL) == HIGH) {
+    digitalWrite(cfg::I2C_SDA, LOW);
+    pinMode(cfg::I2C_SDA, OUTPUT_OPEN_DRAIN);
+    delayMicroseconds(10);
+    pinMode(cfg::I2C_SDA, INPUT_PULLUP);
+    delayMicroseconds(10);
+  }
+  bool released = digitalRead(cfg::I2C_SDA) == HIGH && digitalRead(cfg::I2C_SCL) == HIGH;
+  Wire.begin(cfg::I2C_SDA, cfg::I2C_SCL, 100000);
+  Wire.setTimeOut(50);
+  return released;
+}
+
+bool probeEeprom() {
+  Wire.beginTransmission(cfg::EEPROM_ADDR);
+  return Wire.endTransmission() == 0;
+}
+
+void serviceEeprom() {
+  const uint32_t now = millis();
+  if (eepromHealthy && now - lastI2CProbe >= 5000) {
+    lastI2CProbe = now;
+    if (!probeEeprom()) markEepromFault();
+  }
+  if (eepromHealthy || now - lastI2CTry < 5000) return;
+  lastI2CTry = now;
+  ++i2cRecoveries;
+  if (!recoverBus() || !probeEeprom()) { markEepromFault(); return; }
+  // Rescan only at boot, never after a possibly successful but unverified write:
+  // retrying the same sequence on the same slot avoids duplicating the pulse.
+  if (!journalReady) journalReady = journal.begin();
+  if (!journalReady) { markEepromFault(); return; }
+  eepromHealthy = true;
+  faultRecorded = false;
+  healthDirty = true;
+  Serial.println("[EEPROM] recovered");
+}
 
 // IRQ only takes a timestamp and level. All debouncing, EEPROM and network work
 // happens in loop() to avoid dropping events while another operation is running.
@@ -63,7 +153,7 @@ uint32_t lostUnjournaled = 0, rejectedTooFast = 0, acceptedSinceBoot = 0;
 ReedDebouncer reed(cfg::CONTACT_STABLE_MS, cfg::MIN_REV_INTERVAL_MS);
 
 void queuePulse(uint32_t ms) {
-  if (pulseSize == PULSE_CAP) { ++lostUnjournaled; return; }
+  if (pulseSize == PULSE_CAP) { ++lostUnjournaled; healthDirty = true; return; }
   pulses[pulseHead] = {ms};
   pulseHead = (pulseHead + 1) % PULSE_CAP;
   ++pulseSize;
@@ -96,14 +186,13 @@ uint64_t wallClockMs() {
 }
 
 void flushPulses() {
-  if (!pulseSize) return;
+  if (!pulseSize || !journalReady || !eepromHealthy) return;
   // Max one durable EEPROM write per loop, with explicit readback verification.
   const uint32_t uptime = pulses[pulseTail].uptimeMs;
   uint64_t captureTime = wallClockMs();
   if (captureTime) captureTime -= static_cast<uint32_t>(millis() - uptime);
   if (!journal.append(captureTime, uptime, currentBootToken)) {
-    static uint32_t lastWarning = 0;
-    if (millis() - lastWarning > 2000) { Serial.println("[EEPROM] WRITE FAILED; retrying, sensor queue at risk!"); lastWarning = millis(); }
+    markEepromFault();
     return;
   }
   pulseTail = (pulseTail + 1) % PULSE_CAP;
@@ -141,12 +230,11 @@ void receivedMqtt(String &topic, String &payload) {
 }
 
 void commitAcks() {
-  if (!flight.active || !flight.ackReady) return;
+  if (!flight.active || !flight.ackReady || !eepromHealthy) return;
   uint8_t acked = 0;
   for (uint8_t i = 0; i < flight.count; ++i) {
     if (journal.markAcked(flight.seqs[i])) ++acked;
-    else Serial.printf("[ACK] Failed EEPROM ack seq=%llu; will resend\n",
-                       static_cast<unsigned long long>(flight.seqs[i]));
+    else { markEepromFault(); break; }
   }
   Serial.printf("[ACK] server committed %u records, EEPROM marked %u\n", flight.count, acked);
   flight.active = false; // any unmarked event remains pending and will be resent
@@ -161,7 +249,10 @@ bool sendFlight() {
 }
 
 void makeBatch() {
-  if (flight.active || !mqtt.connected()) return;
+  if (flight.active || !mqtt.connected() || !journalReady || !eepromHealthy) return;
+  static uint32_t lastScan = 0;
+  if (millis() - lastScan < 100) return;
+  lastScan = millis();
   RevRecord records[cfg::MQTT_BATCH_SIZE];
   const size_t count = journal.oldestPending(records, cfg::MQTT_BATCH_SIZE);
   if (!count) return;
@@ -223,8 +314,8 @@ void connectServices() {
     if (!otaStarted && strlen(OTA_PASSWORD) >= 12) {
       ArduinoOTA.setHostname("pedal-bike-001");
       ArduinoOTA.setPassword(OTA_PASSWORD);
-      ArduinoOTA.onStart([]() { Serial.println("[OTA] Starting firmware update"); });
-      ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[OTA] error %u\n", static_cast<unsigned>(e)); });
+      ArduinoOTA.onStart([]() { Serial.println("[OTA] Starting firmware update; do not pedal"); if (watchdogActive) { esp_task_wdt_delete(nullptr); watchdogActive = false; } });
+      ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[OTA] error %u\n", static_cast<unsigned>(e)); watchdogStart(); });
       ArduinoOTA.begin();
       otaStarted = true;
     }
@@ -238,6 +329,7 @@ void connectServices() {
   if (mqtt.connect(clientId, MQTT_USERNAME, MQTT_PASSWORD)) {
     if (mqtt.subscribe(ackTopic, 1)) Serial.println("[MQTT] connected and subscribed to ACKs");
     else { Serial.println("[MQTT] ACK subscription FAILED; reconnecting"); mqtt.disconnect(); }
+    healthDirty = true;
     if (flight.active) flight.publishedAt = 0; // retry unacknowledged batch after connection
   } else {
     Serial.println("[MQTT] connection failed, will retry");
@@ -265,11 +357,59 @@ void initPulseCounter() {
   pcnt_unit_start(pcntUnit);
 }
 
+void publishHealth() {
+  if (!mqtt.connected()) return;
+  static uint64_t last = 0;
+  const uint64_t now = static_cast<uint64_t>(esp_timer_get_time()) / 1000;
+  static uint32_t lastEdgeDrops = 0, lastOverwrites = 0;
+  if (discardedEdges != lastEdgeDrops || journal.overwrittenUnacked() != lastOverwrites) {
+    healthDirty = true;
+    lastEdgeDrops = discardedEdges;
+    lastOverwrites = journal.overwrittenUnacked();
+  }
+  if ((!healthDirty && now - last < 60000) || (last && now - last < 1000)) return;
+  JsonDocument doc;
+  doc["v"] = 1;
+  doc["status"] = eepromHealthy && journalReady && watchdogActive &&
+      !discardedEdges && !lostUnjournaled && !journal.overwrittenUnacked() ? "online" : "degraded";
+  doc["firmware"] = "0.4.0";
+  doc["boot_token"] = currentBootToken;
+  doc["uptime_ms"] = now;
+  doc["reset_reason"] = static_cast<int>(esp_reset_reason());
+  doc["boot_count"] = bootCount;
+  doc["fault_episodes"] = faultEpisodes;
+  doc["heap_free"] = ESP.getFreeHeap();
+  doc["heap_min"] = ESP.getMinFreeHeap();
+  doc["wifi_rssi"] = WiFi.RSSI();
+  doc["eeprom_ok"] = eepromHealthy && journalReady;
+  doc["watchdog"] = watchdogActive;
+  doc["i2c_failures"] = i2cFailures;
+  doc["i2c_recovery_attempts"] = i2cRecoveries;
+  doc["ram_pending"] = pulseSize;
+  doc["edge_drops"] = discardedEdges;
+  doc["ram_drops"] = lostUnjournaled;
+  if (journalReady) {
+    doc["lifetime_revs"] = journal.highestSeq();
+    doc["pending"] = journal.pendingCount();
+    doc["queue_overwrites"] = journal.overwrittenUnacked();
+  }
+  String payload;
+  serializeJson(doc, payload);
+  last = now;
+  if (mqtt.publish(healthTopic, payload, false, 1)) healthDirty = false;
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("\nPEDAL. firmware v0.3 (C6) - DO NOT connect bike-001 to simulator data");
+  Serial.println("\nPEDAL. firmware v0.4.0 (C6)");
   currentBootToken = esp_random();
+  if (diagnostics.begin("pedal_diag", false)) {
+    bootCount = diagnostics.getUInt("boots", 0) + 1;
+    faultEpisodes = diagnostics.getUInt("faults", 0);
+    diagnostics.putUInt("boots", bootCount);
+  }
+  watchdogStart();
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   // External 4.7 kΩ pull-up: 3V3 -- resistor -- GPIO2 -- reed -- GND.
@@ -277,26 +417,31 @@ void setup() {
   pinMode(cfg::SENSOR_GPIO, INPUT);
   reed.begin(digitalRead(cfg::SENSOR_GPIO) == LOW, millis());
 
-  // Refuse to count if durability hardware is unavailable.
-  while (!journal.begin()) {
-    Serial.println("[FATAL] AT24C256 absent or unreadable. Check 3.3V, SDA, SCL, address.");
-    delay(3000);
-  }
+  // Keep networking and OTA available even when EEPROM is absent.
+  Wire.begin(cfg::I2C_SDA, cfg::I2C_SCL, 100000);
+  Wire.setTimeOut(50);
+  journalReady = journal.begin();
+  eepromHealthy = journalReady;
+  if (!journalReady) markEepromFault();
   initPulseCounter();
   attachInterrupt(digitalPinToInterrupt(cfg::SENSOR_GPIO), sensorChanged, CHANGE);
   mqtt.begin(MQTT_HOST, MQTT_PORT, network);
   mqtt.setOptions(30, true, 1000);
+  mqtt.setWill(healthTopic.c_str(), "{\"v\":1,\"status\":\"offline\"}", false, 1);
   mqtt.onMessage(receivedMqtt);
   Serial.printf("[ready] device=%s seq=%llu\n", cfg::DEVICE_ID,
                 static_cast<unsigned long long>(journal.highestSeq()));
 }
 
 void loop() {
+  watchdogFeed();
   handleEdges();
+  serviceEeprom();
   flushPulses();
   connectServices();
   commitAcks();
-  if (mqtt.connected()) {
+  publishHealth();
+  if (mqtt.connected() && eepromHealthy) {
     if (!flight.active) makeBatch();
     else if (millis() - flight.publishedAt >= cfg::ACK_TIMEOUT_MS) {
       // Retry identical batch if application ACK lost (DB deduplicates).
@@ -309,8 +454,8 @@ void loop() {
     int rawPulses = -1;
     if (pcntUnit) { pcnt_unit_get_count(pcntUnit, &rawPulses); pcnt_unit_clear_count(pcntUnit); }
     Serial.printf("[status] seq=%llu pending=%lu ram=%u rawPCNT=%d accepted=%lu tooFast=%lu shortGlitches=%lu rawTransitions=%lu edgeDrops=%lu ramDrops=%lu queueOverwrites=%lu wifi=%d mqtt=%d\n",
-      static_cast<unsigned long long>(journal.highestSeq()),
-      static_cast<unsigned long>(journal.pendingCount()), static_cast<unsigned>(pulseSize), rawPulses,
+      static_cast<unsigned long long>(journalReady ? journal.highestSeq() : 0),
+      static_cast<unsigned long>(journalReady ? journal.pendingCount() : 0), static_cast<unsigned>(pulseSize), rawPulses,
       static_cast<unsigned long>(acceptedSinceBoot), static_cast<unsigned long>(rejectedTooFast),
       static_cast<unsigned long>(reed.shortGlitches()), static_cast<unsigned long>(reed.rawTransitions()),
       static_cast<unsigned long>(discardedEdges), static_cast<unsigned long>(lostUnjournaled),

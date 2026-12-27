@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 
 from . import store
+from .device_health import DeviceHealth
 
 LOG = logging.getLogger("pedal")
 logging.basicConfig(level=logging.INFO)
@@ -67,6 +68,7 @@ class SocketHub:
 
 
 hub = SocketHub()
+device_health = DeviceHealth()
 
 
 class MqttIngestor:
@@ -82,23 +84,33 @@ class MqttIngestor:
 
     def connected(self, client, userdata, flags, reason_code, properties):
         if not reason_code.is_failure:
+            device_health.connection(True)
             client.subscribe("pedal/v1/+/events", qos=1)
+            client.subscribe("pedal/v1/+/health", qos=0)  # no offline QoS1 heartbeat backlog
             LOG.info("MQTT connected, subscribed to bike events")
         else:
             LOG.error("MQTT connect rejected: %s", reason_code)
 
     def disconnected(self, client, userdata, disconnect_flags, reason_code, properties):
+        device_health.connection(False)
         LOG.warning("MQTT disconnected: %s", reason_code)
 
     def message(self, client, userdata, msg):
         parts = msg.topic.split("/")
-        if len(parts) != 4 or parts[:2] != ["pedal", "v1"] or parts[3] != "events":
+        if len(parts) != 4 or parts[:2] != ["pedal", "v1"] or parts[3] not in ("events", "health"):
             return
         device = parts[2]
         try:
-            if len(msg.payload) > 60_000:
+            if len(msg.payload) > (4096 if parts[3] == "health" else 60_000):
                 raise ValueError("Oversized MQTT payload")
             payload = json.loads(msg.payload)
+            if parts[3] == "health":
+                if not device_health.ingest(device, payload, retained=msg.retain):
+                    LOG.warning("Rejected device heartbeat from %s", device)
+                else:
+                    LOG.log(logging.INFO if payload.get("status") == "online" else logging.WARNING,
+                            "Device health %s %s", device, json.dumps(payload, separators=(",", ":")))
+                return
             result = store.ingest(payload, device)
             # Durable SQLite commit has completed before application ACK.
             ack = json.dumps(result, separators=(",", ":"))
@@ -154,7 +166,7 @@ app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
 
 @app.middleware("http")
 async def auth(request: Request, call_next):
-    if request.url.path in ("/health", "/login") or request.url.path.startswith("/static/"):
+    if request.url.path in ("/health", "/device-health", "/login") or request.url.path.startswith("/static/"):
         return await call_next(request)
     if not cookie_valid(request.cookies.get("pedal_session")):
         if request.url.path.startswith("/api/"):
@@ -166,6 +178,18 @@ async def auth(request: Request, call_next):
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/device-health")
+async def device_health_probe():
+    health = device_health.snapshot(DEVICE_ID)
+    return JSONResponse({"status": health["status"]},
+                        status_code=200 if health["status"] == "online" else 503)
+
+
+@app.get("/api/v1/devices/{device}/health")
+async def device_health_details(device: str):
+    return device_health.snapshot(device)
 
 
 @app.get("/login")

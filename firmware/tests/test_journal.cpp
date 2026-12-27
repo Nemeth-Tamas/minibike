@@ -17,14 +17,20 @@ uint8_t FakeWire::endTransmission(bool stop) {
   }
   return 0;
 }
-int FakeWire::requestFrom(int,size_t count) { left=static_cast<int>(count);return left; }
+int FakeWire::requestFrom(int,size_t count) { if (failNextRead) { failNextRead=false; return 0; } left=static_cast<int>(count);return left; }
 int FakeWire::read() { if(left--<1)return -1;return memory[cursor++]; }
 
 int main() {
   static RevJournal first;
   assert(first.begin());
   assert(first.highestSeq()==0);
+  // EEPROM write landed but its verification read failed. Retrying must use
+  // the same sequence and not create another lifetime revolution.
+  Wire.failNextRead = true;
+  assert(!first.append(1794770000000ULL, 1000, 0xABCD));
+  assert(first.highestSeq() == 0);
   assert(first.append(1794770000000ULL, 1000, 0xABCD));
+  assert(first.highestSeq() == 1);
   assert(first.append(1794770001000ULL, 2000, 0xABCD));
   assert(first.pendingCount()==2);
   assert(first.markAcked(1));
