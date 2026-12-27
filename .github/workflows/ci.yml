@@ -30,3 +30,18 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run host-side EEPROM journal and debouncer tests
         run: bash firmware/tests/run.sh
+
+  build-firmware-c6:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PlatformIO
+        run: python -m pip install platformio
+      - name: Build ESP32-C6 with example credentials (no upload)
+        working-directory: firmware
+        run: |
+          cp include/secrets.h.example include/secrets.h
+          pio run -e pedal_c6
