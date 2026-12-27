@@ -5,8 +5,9 @@ No EEPROM record or event MQTT format migration. Journal recovery retains the ex
 Do not pedal during deployment. A physical power failure cannot be repaired by firmware.
 
 ## Rollout
-1. On delta2, update the backend and Mosquitto ACL together, preserving the existing
-   .env, passwords and Docker volumes. Rebuild backend and restart MQTT:
+1. On delta2, from the Git source checkout run `bash server/scripts/upgrade_reliability.sh`.
+   This checks for local customizations, backs up live backend/ACL and SQLite, then updates
+   backend and Mosquitto ACL while preserving .env, passwords and Docker volumes. Manual equivalent:
    `docker compose up -d --build backend; docker compose restart mqtt`.
    Confirm existing dashboard and /health work. Do not run simulator or reset data.
 2. On the Windows firmware checkout, preserve include/secrets.h and build
@@ -15,7 +16,9 @@ Do not pedal during deployment. A physical power failure cannot be repaired by f
    advertises pedal-bike-001.local if ArduinoOTA was enabled with a password of >=12 chars.
    Test reachability from the same LAN; UDP 3232 and the upload callback TCP port must
    be permitted. No public WAN exposure. USB recovery may still be necessary.
-4. Create an untracked copy of platformio.ini named platformio.ota.ini, append:
+4. Preferred: run `.\Upload-OTA.ps1` from the PlatformIO terminal; supply the current IP
+   and unchanged OTA password, then confirm only after the build passes. Manual option:
+   Create an untracked copy of platformio.ini named platformio.ota.ini, append:
    ```ini
    [env:pedal_c6_ota]
    extends = env:pedal_c6
