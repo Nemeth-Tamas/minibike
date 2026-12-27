@@ -1,3 +1,7 @@
+# Deployment and updates
+
+Use one permanent Git checkout per machine. See [DEPLOYMENT.md](DEPLOYMENT.md) for the in-place Linux updater (`./update`), one-time migration, and Windows OTA updater (`firmware/update.ps1`). Legacy ZIP/staging upgrade instructions below and in older documents are historical.
+
 # PEDAL — DIY exercise-bike telemetry and pedal-powered incremental game
 
 An ESP32-C6 SuperMini counts a real normally-open reed switch, preserves events in AT24C256 EEPROM, and sends them via authenticated MQTT to a Docker Compose server on Ubuntu. SQLite stores individual revolutions and bounded aggregates; a live web dashboard supplies cadence, sessions, goals, achievements, fitness analytics and the **GEARBOUND** combat-incremental RPG with a persisted GAME ON/OFF switch and no involuntary deaths/resets (pedal instead of clicking).

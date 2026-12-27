@@ -22,3 +22,7 @@ upgrade-backups/
 **/.DS_Store
 *.pyc
 *.log
+
+# Local OTA settings (never commit)
+platformio.ota.local.ini
+ota-host.local

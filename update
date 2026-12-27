@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Deploy the checked-out revision directly. Never clone/copy code to a staging directory.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SERVER="$ROOT/server"
+PROJECT=pedal-telemetry
+cd "$SERVER"
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+[[ $# == 0 || ( $# == 2 && "$1" == "--migrate" ) ]] || die "Usage: ./update [--migrate /path/to/old/deployment]"
+command -v docker >/dev/null || die "Docker is required"
+command -v flock >/dev/null || die "flock is required"
+# The lock file lives in an ignored directory and is reused across updates.
+mkdir -p upgrade-backups
+exec 9>upgrade-backups/.update.lock
+flock -n 9 || die "Another update is running"
+
+if [[ $# == 2 ]]; then
+    OLD="$(cd "$2" && pwd)" || die "Old deployment not found"
+    [[ "$OLD" != "$SERVER" ]] || die "Old and new deployment must differ"
+    for f in .env mosquitto/config/passwords; do
+        [[ -s "$OLD/$f" ]] || die "Missing old $f"
+        if [[ -e "$SERVER/$f" ]] && ! cmp -s "$OLD/$f" "$SERVER/$f"; then
+            die "Existing $f differs; review manually, no credentials overwritten"
+        fi
+    done
+    # Custom broker/Compose rules must not silently disappear in migration.
+    for f in compose.yaml mosquitto/config/mosquitto.conf mosquitto/config/acl; do
+        cmp -s "$OLD/$f" "$SERVER/$f" || die "Old $f differs; review before migration"
+    done
+    [[ -e .env ]] || install -m 600 "$OLD/.env" .env
+    [[ -e mosquitto/config/passwords ]] || install -m 644 "$OLD/mosquitto/config/passwords" mosquitto/config/passwords
+fi
+[[ -s .env && -s mosquitto/config/passwords ]] || die "Missing local credentials. Migrate existing deployment or use server/scripts/init.sh for a NEW installation only."
+dc() { docker compose --project-name "$PROJECT" --env-file "$SERVER/.env" -f "$SERVER/compose.yaml" "$@"; }
+dc config --quiet
+# The project and volume names must remain identical to the original live deployment.
+for volume in "${PROJECT}_pedal-data" "${PROJECT}_mqtt-data"; do
+    docker volume inspect "$volume" >/dev/null || die "Existing volume $volume not found; refusing to create an empty database or broker"
+done
+BACKEND="$(dc ps -q backend)"
+BROKER="$(dc ps -q mqtt)"
+[[ -n "$BACKEND" && -n "$BROKER" ]] || die "Start the existing backend and MQTT broker before updating"
+check_mount() {
+    local id="$1" path="$2" expected="$3" actual
+    actual="$(docker inspect -f "{{range .Mounts}}{{if eq .Destination \"$path\"}}{{.Name}}{{end}}{{end}}" "$id")"
+    [[ "$actual" == "$expected" ]] || die "Unexpected volume at $path: $actual; expected $expected"
+}
+check_mount "$BACKEND" /data "${PROJECT}_pedal-data"
+check_mount "$BROKER" /mosquitto/data "${PROJECT}_mqtt-data"
+# Build before disrupting the running containers.
+dc build backend
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+SNAP="pedals-pre-update-$STAMP.sqlite3"
+BACKUP="$SERVER/upgrade-backups/$SNAP"
+dc exec -T backend python - "$SNAP" <<'PY'
+import os, sqlite3, sys
+name = "/data/" + sys.argv[1]
+src = sqlite3.connect("file:/data/pedals.sqlite3?mode=ro", uri=True)
+dst = sqlite3.connect(name)
+try:
+    src.backup(dst)
+    if dst.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        raise RuntimeError("SQLite backup integrity check failed")
+finally:
+    dst.close()
+    src.close()
+os.chmod(name, 0o600)
+PY
+dc cp "backend:/data/$SNAP" "$BACKUP"
+[[ -s "$BACKUP" ]] || die "Database backup missing"
+chmod 600 "$BACKUP"
+dc exec -T backend rm "/data/$SNAP"
+# Recreate, not down/up: same project, same named data volumes, new repo bind mount.
+dc up -d --no-deps --force-recreate mqtt backend
+BACKEND="$(dc ps -q backend)"
+BROKER="$(dc ps -q mqtt)"
+check_mount "$BACKEND" /data "${PROJECT}_pedal-data"
+check_mount "$BROKER" /mosquitto/data "${PROJECT}_mqtt-data"
+CONFIG_SOURCE="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/mosquitto/config"}}{{.Source}}{{end}}{{end}}' "$BROKER")"
+[[ "$CONFIG_SOURCE" == "$SERVER/mosquitto/config" ]] || die "Broker still points to an unexpected config directory: $CONFIG_SOURCE"
+for attempt in {1..30}; do
+    if dc exec -T backend python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3)" >/dev/null 2>&1; then
+        printf 'PEDAL updated in place. SQLite backup: %s\n' "$BACKUP"
+        dc ps
+        exit 0
+    fi
+    sleep 2
+done
+die "Backend did not become healthy. Check docker compose logs; the old database and backup were preserved."
